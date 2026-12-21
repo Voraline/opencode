@@ -1,0 +1,74 @@
+name: build-desktop-windows-x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Cargo profile"
+        type: choice
+        default: release-thin
+        options: [release-thin, release]
+      bundle_cli:
+        description: "Bundle the opencode CLI inside the app"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  OPENCODE_RUNE_BUILD_CHANNEL: dev
+  OPENCODE_CHANNEL: dev
+  OPENCODE_RUNE_VERSION: 0.0.0-dev-${{ github.run_number }}
+  OPENCODE_VERSION: 0.0.0-dev-${{ github.run_number }}
+  OPENCODE_RUNE_BUNDLE_CLI: ${{ inputs.bundle_cli && '1' || '0' }}
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64-v3
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: packages/desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup toolchain install
+
+      - name: Verify x86-64-v3 flag
+        shell: bash
+        run: rustc -C target-cpu=x86-64-v3 --print cfg | grep -x 'target_feature="avx2"'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/desktop
+          key: ${{ inputs.profile }}-v3
+
+      - name: Stamp crate version
+        shell: bash
+        run: apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
+
+      - name: Build desktop
+        shell: pwsh
+        env:
+          WIN_PROFILE: ${{ inputs.profile }}
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          apps/installer/scripts/package.ps1 -Out "$env:RUNNER_TEMP/stage" -Arch x64 -Profile $env:WIN_PROFILE -StageOnly
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/out" | Out-Null
+          [IO.Compression.ZipFile]::CreateFromDirectory("$env:RUNNER_TEMP\stage\stage", "$env:RUNNER_TEMP\out\OpenCode-Dev-windows-x64.zip", [IO.Compression.CompressionLevel]::Fastest, $false)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencode-desktop-windows-x64
+          path: ${{ runner.temp }}/out/*
+          retention-days: 14
+          if-no-files-found: error
