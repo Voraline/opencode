@@ -56,6 +56,18 @@ jobs:
         shell: bash
         run: apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
 
+      - uses: ./.github/actions/setup-bun
+
+      - name: Build CLI from this repo
+        if: ${{ inputs.bundle_cli }}
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          bun install
+          cd packages/cli
+          bun run script/build.ts --single --baseline
+          echo "OPENCODE_RUNE_CLI_BIN=$GITHUB_WORKSPACE/packages/cli/dist/opencode-windows-x64-baseline/bin/opencode.exe" >> "$GITHUB_ENV"
+
       - name: Build desktop
         shell: pwsh
         env:
