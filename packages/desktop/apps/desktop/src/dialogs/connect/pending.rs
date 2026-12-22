@@ -18,7 +18,7 @@ use rune::Tx;
 use session_view::dialog::DialogSize;
 
 use super::jobs::{spawn_connect_job_on, spawn_mcp_job_on};
-use super::split::ConnectDialogsModule;
+use super::split::{ConnectAuxModule, ConnectDialogsModule};
 use crate::mcp::{MCP, active_mcp_directory, active_mcp_server};
 use crate::{App, Route};
 
@@ -49,6 +49,15 @@ impl SplitOverlay {
 
     pub(super) fn is_connect_family(self) -> bool {
         matches!(self, Self::Connect | Self::Welcome | Self::UsageLimit | Self::Unpaid)
+    }
+
+    pub(super) fn is_aux(self) -> bool {
+        matches!(self, Self::Welcome | Self::UsageLimit | Self::Mcp | Self::McpSignIn | Self::McpSignOut)
+    }
+
+    #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+    pub(super) fn is_accounts(self) -> bool {
+        matches!(self, Self::Unpaid)
     }
 
     pub(super) fn dialog_size(self) -> DialogSize {
@@ -384,32 +393,71 @@ fn toast_mcp_failure(s: &mut App, name: &str, stale: bool) {
     crate::status_toast::fail(s, title, detail);
 }
 
+fn replay_aux_action(s: &mut App, m: ConnectAuxModule, action: PendingConnectAction, tx: &mut Tx) {
+    match action {
+        PendingConnectAction::OpenUsageLimit { ctx, workspace } => {
+            if ctx.matches_dialog(s, SplitOverlay::UsageLimit, false) {
+                let _ = (m.open_usage_limit)(s, workspace, tx);
+            }
+        }
+        PendingConnectAction::OpenMcp { ctx } => {
+            if ctx.matches_dialog(s, SplitOverlay::Mcp, false) {
+                (m.open_mcp_dialog)(s, tx);
+            }
+        }
+        PendingConnectAction::McpJob { server, server_token, job } => {
+            if token_is_alive(&server_token) {
+                spawn_mcp_job_on(s, &server, job);
+            } else {
+                settle_expired_mcp_job(s, &server, &job, tx);
+            }
+        }
+        PendingConnectAction::McpReply { server, server_token, reply } => {
+            if token_is_alive(&server_token) {
+                (m.apply_mcp_reply_on)(s, &server, reply, tx);
+            } else {
+                settle_expired_mcp_reply(s, &server, &reply, tx);
+            }
+        }
+        PendingConnectAction::CloseMcpForServer { server, permanent } => {
+            (m.close_mcp_for_server)(s, &server, permanent, tx);
+        }
+        PendingConnectAction::OpenConnect { .. }
+        | PendingConnectAction::OpenUnpaid { .. }
+        | PendingConnectAction::ActivateAccount { .. }
+        | PendingConnectAction::ConnectJob { .. }
+        | PendingConnectAction::ConnectReply { .. } => {}
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+pub(super) fn replay_aux_actions(s: &mut App, m: ConnectAuxModule, actions: Vec<PendingConnectAction>, tx: &mut Tx) {
+    for action in actions {
+        replay_aux_action(s, m, action, tx);
+    }
+}
+
 pub(super) fn replay_actions(s: &mut App, m: ConnectDialogsModule, actions: Vec<PendingConnectAction>, tx: &mut Tx) {
     for action in actions {
         match action {
             PendingConnectAction::OpenConnect { ctx, provider, from_settings, accounts } => {
                 if !ctx.matches_dialog(s, SplitOverlay::Connect, from_settings) { continue; }
                 if accounts && let Some(id) = provider.as_deref() {
+                    #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
                     (m.open_connect_accounts)(s, id, from_settings, tx);
+                    #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+                    super::split::replay_open_connect_accounts(s, id, from_settings, tx);
                 } else {
                     (m.open_connect)(s, provider.as_deref(), from_settings, tx);
                 }
             }
-            PendingConnectAction::OpenUsageLimit { ctx, workspace } => {
-                if ctx.matches_dialog(s, SplitOverlay::UsageLimit, false) {
-                    let _ = (m.open_usage_limit)(s, workspace, tx);
-                }
-            }
+            #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
             PendingConnectAction::OpenUnpaid { ctx } => {
                 if ctx.matches_dialog(s, SplitOverlay::Unpaid, false) {
                     (m.open_unpaid)(s, tx);
                 }
             }
-            PendingConnectAction::OpenMcp { ctx } => {
-                if ctx.matches_dialog(s, SplitOverlay::Mcp, false) {
-                    (m.open_mcp_dialog)(s, tx);
-                }
-            }
+            #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
             PendingConnectAction::ActivateAccount { ctx, provider_name, account_id, account_label } => {
                 if ctx.matches_account_switch(s) {
                     (m.activate_account)(s, &provider_name, &account_id, &account_label);
@@ -423,23 +471,16 @@ pub(super) fn replay_actions(s: &mut App, m: ConnectDialogsModule, actions: Vec<
             PendingConnectAction::ConnectReply { server, server_token, reply } => {
                 if token_is_alive(&server_token) { (m.apply_connect_reply_on)(s, &server, reply, tx); }
             }
-            PendingConnectAction::McpJob { server, server_token, job } => {
-                if token_is_alive(&server_token) {
-                    spawn_mcp_job_on(s, &server, job);
-                } else {
-                    settle_expired_mcp_job(s, &server, &job, tx);
-                }
-            }
-            PendingConnectAction::McpReply { server, server_token, reply } => {
-                if token_is_alive(&server_token) {
-                    (m.apply_mcp_reply_on)(s, &server, reply, tx);
-                } else {
-                    settle_expired_mcp_reply(s, &server, &reply, tx);
-                }
-            }
-            PendingConnectAction::CloseMcpForServer { server, permanent } => {
-                (m.close_mcp_for_server)(s, &server, permanent, tx);
-            }
+            #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+            other => replay_aux_action(s, m.aux, other, tx),
+            #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+            PendingConnectAction::OpenUsageLimit { .. }
+            | PendingConnectAction::OpenUnpaid { .. }
+            | PendingConnectAction::ActivateAccount { .. }
+            | PendingConnectAction::OpenMcp { .. }
+            | PendingConnectAction::McpJob { .. }
+            | PendingConnectAction::McpReply { .. }
+            | PendingConnectAction::CloseMcpForServer { .. } => {}
         }
     }
 }
