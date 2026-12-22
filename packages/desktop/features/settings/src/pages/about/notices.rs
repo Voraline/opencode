@@ -26,17 +26,30 @@ const COMPACT: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
 const META: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0);
 const PRE: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0).mono();
 
-// Packaged macOS builds (`build-app.sh`, `OPENCODE_RUNE_BUNDLE_ASSETS=1`) already ship
-// `Contents/Resources/THIRD_PARTY_NOTICES.md`; read it on open instead of embedding ~81 KiB.
+// Packaged macOS (`build-app.sh`), Windows (`package.ps1`, `pgo.ps1 -Layout dll`), and Linux
+// (`package-linux.sh`, `nix/desktop.nix`) builds already ship `THIRD_PARTY_NOTICES.md` on disk;
+// read it on open instead of embedding 82,955 B.
 #[cfg(not(target_arch = "wasm32"))]
-const BUNDLE_NOTICES: bool = cfg!(target_os = "macos")
-    && matches!(
+const BUNDLE_NOTICES: bool = {
+    let bundle_assets = matches!(
         option_env!("OPENCODE_RUNE_BUNDLE_ASSETS"),
         Some(v) if matches!(v.as_bytes(), b"1")
     );
+    let linux_packaged = cfg!(target_os = "linux")
+        && (matches!(
+            option_env!("OPENCODE_RUNE_PACKAGED"),
+            Some(v) if matches!(v.as_bytes(), b"1")
+        ) || matches!(
+            option_env!("OPENCODE_RUNE_BUILD_CHANNEL"),
+            Some(v) if !v.is_empty() && !matches!(v.as_bytes(), b"local")
+        ));
+    (cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) && bundle_assets) || linux_packaged
+};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions))]
 const RAW_NOTICES: &str = if BUNDLE_NOTICES { "" } else { include_str!("../../../../../THIRD_PARTY_NOTICES.md") };
+#[cfg(all(not(target_arch = "wasm32"), not(debug_assertions)))]
+opencode_kit::pack_raw_deflate!(packed, (if super::BUNDLE_NOTICES { "" } else { include_str!("../../../../../THIRD_PARTY_NOTICES.md") }).as_bytes());
 
 /// Whether the Third-party notices dialog is open and which license disclosures are expanded.
 #[derive(Default)]
@@ -129,19 +142,52 @@ const _: () = assert!(std::mem::size_of::<Block>() == 32);
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_bundled_notices() -> Vec<Section> {
-    let Some(path) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/THIRD_PARTY_NOTICES.md")))
-    else {
+    const FILE: &str = "THIRD_PARTY_NOTICES.md";
+    let Ok(exe) = std::env::current_exe() else {
         return Vec::new();
     };
-    std::fs::read_to_string(path).map(|raw| parse_notices(&raw)).unwrap_or_default()
+    let Some(exe_dir) = exe.parent() else {
+        return Vec::new();
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(raw) = exe_dir.parent().and_then(|p| std::fs::read_to_string(p.join("Resources").join(FILE)).ok()) {
+        return parse_notices(&raw);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(raw) = std::fs::read_to_string(exe_dir.join(FILE)) {
+        return parse_notices(&raw);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(doc_dir) = exe_dir.parent().map(|p| p.join("share").join("doc")) {
+        if let Some(exe_name) = exe.file_name()
+            && let Ok(raw) = std::fs::read_to_string(doc_dir.join(exe_name).join(FILE))
+        {
+            return parse_notices(&raw);
+        }
+        let slug = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+            Some("stable") => "opencode",
+            Some("dev") => "opencode-dev",
+            Some("beta") => "opencode-rune",
+            _ => "opencode-dev-local",
+        };
+        for dir in [slug, "opencode-desktop"] {
+            if let Ok(raw) = std::fs::read_to_string(doc_dir.join(dir).join(FILE)) {
+                return parse_notices(&raw);
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn sections() -> &'static [Section] {
     static PARSED: OnceLock<Vec<Section>> = OnceLock::new();
-    PARSED.get_or_init(|| if BUNDLE_NOTICES { load_bundled_notices() } else { parse_notices(RAW_NOTICES) })
+    PARSED.get_or_init(|| if BUNDLE_NOTICES { load_bundled_notices() } else {
+        #[cfg(debug_assertions)]
+        { parse_notices(RAW_NOTICES) }
+        #[cfg(not(debug_assertions))]
+        { opencode_kit::json::decompress_raw_utf8_exact(&packed::DATA, packed::RAW_LEN).map_or_else(Vec::new, |s| parse_notices(&s)) }
+    })
 }
 
 #[cfg(target_arch = "wasm32")]

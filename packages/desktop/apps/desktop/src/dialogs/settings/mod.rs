@@ -145,6 +145,7 @@ impl SettingsHost for App {
         fn set_settings_open(&mut self, open: bool);
         fn set_zoom_level(&mut self, level: f32);
         fn sync_tab_layout(&mut self, tx: &mut Tx);
+        fn sync_draft_worktree(&mut self);
         fn set_auto_accept(&mut self, on: bool);
         fn set_project_auto_accept(&mut self, project_id: &str, value: Option<bool>);
         fn set_pinch_zoom(&mut self, on: bool, tx: &mut Tx);
@@ -392,6 +393,7 @@ impl SettingsHost for App {
                 keybind: c.keybind,
                 has_keys: c.keys.is_some(),
                 follows: c.follows,
+                slash_only: c.slash_only,
             })
             .collect()
     }
@@ -655,6 +657,12 @@ pub(super) fn restore_focus_after_settings_close_app(s: &mut App, tx: &mut Tx) {
         && focus != "prompt"
     {
         tx.return_focus(focus, tx.focus_visible());
+    } else if let crate::Route::Session { id, .. } = &*rune::Tracked::untracked(&s.route)
+        && crate::speech::system_screen_reader_active(s, tx)
+    {
+        let heading = if s.session_untracked(id).is_some_and(|info| info.parent.is_some()) { "title" } else { "title-heading" };
+        s.composer.focused = false;
+        tx.focus_when_shown(heading, false);
     } else if s.has_composer() && crate::auto_focus_composer(tx) {
         s.composer.focused = true;
     } else {
@@ -662,6 +670,9 @@ pub(super) fn restore_focus_after_settings_close_app(s: &mut App, tx: &mut Tx) {
     }
 }
 
-pub(super) fn on_toggle_settings_opened_app(_s: &mut App, tx: &mut Tx) {
-    tx.focus_when_shown("settings", tx.focus_visible());
+pub(super) fn on_toggle_settings_opened_app(s: &mut App, tx: &mut Tx) {
+    // Under assistive tech, focusing the full `settings` scroller triggers NVDA to read the entire
+    // Preferences page in one blocking utterance; land on `settings-back` instead.
+    let target = if !s.window.is_settings() && tx.assistive_technology() { "settings-back" } else { "settings" };
+    tx.focus_when_shown(target, tx.focus_visible());
 }
